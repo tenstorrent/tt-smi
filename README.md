@@ -449,6 +449,14 @@ $ tt-smi --sysfs
 
 Units are SI (°C, W, A, V, RPM, MHz). Fields the driver does not expose (for example GDDR temperatures) are not included; use `tt-smi -s` for the full report. The module (`tt_smi/sysfs_telemetry.py`) only uses the Python standard library, so monitoring scripts can import it directly.
 
+### Processes, health and topology (`--processes`, `--health`, `--topology`)
+
+These views are read-only and never open the device.
+
+- `tt-smi --processes` lists every process holding `/dev/tenstorrent/<n>` open, found by scanning `/proc/<pid>/fd`. Each entry shows the PID, device, number of open fds, user, command line and container ID (Docker, containerd, CRI-O or Podman, taken from `/proc/<pid>/cgroup`). Without root you can't read another user's fd table. Those processes still appear, from the driver's `/proc/driver/tenstorrent/<n>/pids` list, with `open_fds: null`.
+- `tt-smi --health` reports, per device, the PCIe link (current against max, with a `downtrained` flag), the AER error counters from `aer_dev_{correctable,nonfatal,fatal}`, the thermal trip count, and whether the firmware heartbeat advances over one second. It exits with code 1 if any issue is found, so it can serve as a health check.
+- `tt-smi --topology` shows the host-side layout of all cards: BDF, NUMA node, local CPUs, upstream PCIe bridge path and link, grouped by root port. Card-to-card Ethernet links need a device open; use `tt-smi -ls` for those.
+
 ## License
 
 Apache 2.0 - https://www.apache.org/licenses/LICENSE-2.0.txt

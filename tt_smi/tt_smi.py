@@ -161,6 +161,27 @@ def parse_args():
         action="store_true",
         help="Skip waiting for Ethernet training post reset.",
     )
+    parser.add_argument(
+        "--processes",
+        default=False,
+        action="store_true",
+        help="List processes (and containers) holding each /dev/tenstorrent/<n> "
+        "open, read-only from /proc. Does not open the device.",
+    )
+    parser.add_argument(
+        "--health",
+        default=False,
+        action="store_true",
+        help="Per-device health from sysfs: PCIe link vs max, AER error counters, "
+        "thermal trips, firmware heartbeat. Exit code 1 if any issue. "
+        "Does not open the device.",
+    )
+    parser.add_argument(
+        "--topology",
+        default=False,
+        action="store_true",
+        help="Host PCIe/NUMA topology of all cards from sysfs. Does not open the device.",
+    )
     args = parser.parse_args()
     return args
 
@@ -232,6 +253,13 @@ def main():
             CMD_LINE_COLOR.ENDC,
         )
         sys.exit(1)
+
+    # Read-only /proc + sysfs views; none of them open the device.
+    for kind in ("processes", "health", "topology"):
+        if getattr(args, kind):
+            from tt_smi.sysfs_health import main as health_main
+
+            sys.exit(health_main(kind))
 
     # Lightweight sysfs snapshot: never opens the device, so handle it before
     # any UMD/luwen discovery.
