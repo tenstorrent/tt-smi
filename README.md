@@ -449,6 +449,27 @@ $ tt-smi --sysfs
 
 Units are SI (°C, W, A, V, RPM, MHz). Fields the driver does not expose (for example GDDR temperatures) are not included; use `tt-smi -s` for the full report. The module (`tt_smi/sysfs_telemetry.py`) only uses the Python standard library, so monitoring scripts can import it directly.
 
+### Scriptable queries and watch mode (`--query`, `--watch`)
+
+For scripts and logging there is an nvidia-smi-style query interface. Like `--sysfs`, it reads only sysfs/hwmon and never opens the device.
+
+```
+$ tt-smi --query index,temp,power,aiclk --format csv
+index,temp,power,aiclk
+0,69.99,90,1350
+
+$ tt-smi --query index,temp,power --format json
+[{"index": 0, "temp": 69.99, "power": 90.0}]
+
+# Sample every 30 s and append to a CSV file (header written once)
+$ tt-smi --watch 30 --output tt-telemetry.csv
+
+# 12 samples, 5 s apart, as JSON Lines
+$ tt-smi --query timestamp,index,temp,power --format json --watch 5 --count 12
+```
+
+`tt-smi --query-fields` lists the available fields: timestamp, index, bus_id, board_type, serial, fw_bundle, pcie_link, temp, temp_limit, power, current, voltage, aiclk, axiclk, arcclk, fan, heartbeat, therm_trip_count and processes. Values the driver does not expose are left empty in CSV and are `null` in JSON.
+
 ## License
 
 Apache 2.0 - https://www.apache.org/licenses/LICENSE-2.0.txt

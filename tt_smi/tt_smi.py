@@ -161,6 +161,56 @@ def parse_args():
         action="store_true",
         help="Skip waiting for Ethernet training post reset.",
     )
+    query = parser.add_argument_group(
+        "scriptable queries (sysfs only, never opens the device)"
+    )
+    query.add_argument(
+        "--query",
+        metavar="FIELDS",
+        default=None,
+        help="Comma-separated fields to print per device, e.g. temp,power,aiclk. "
+        "Use --query-fields to list them.",
+    )
+    query.add_argument(
+        "--format",
+        choices=["csv", "json"],
+        default="csv",
+        dest="query_format",
+        help="Output format for --query/--watch (default: csv)",
+    )
+    query.add_argument(
+        "--noheader",
+        default=False,
+        action="store_true",
+        help="Omit the CSV header row",
+    )
+    query.add_argument(
+        "--watch",
+        metavar="SECONDS",
+        type=float,
+        default=None,
+        help="Sample every SECONDS (implies --query with default fields if not given)",
+    )
+    query.add_argument(
+        "--count",
+        metavar="N",
+        type=int,
+        default=None,
+        help="Stop --watch after N samples (default: run until interrupted)",
+    )
+    query.add_argument(
+        "--output",
+        metavar="FILE",
+        default=None,
+        help="Append --query/--watch output to FILE instead of stdout "
+        "(json becomes JSON Lines)",
+    )
+    query.add_argument(
+        "--query-fields",
+        default=False,
+        action="store_true",
+        help="List the fields --query accepts and exit",
+    )
     args = parser.parse_args()
     return args
 
@@ -232,6 +282,26 @@ def main():
             CMD_LINE_COLOR.ENDC,
         )
         sys.exit(1)
+
+    # Scriptable queries / watch mode read sysfs only, like --sysfs.
+    if args.query_fields:
+        from tt_smi.sysfs_query import describe_fields
+
+        print(describe_fields())
+        sys.exit(0)
+    if args.query is not None or args.watch is not None:
+        from tt_smi.sysfs_query import run as run_query
+
+        sys.exit(
+            run_query(
+                args.query,
+                fmt=args.query_format,
+                watch=args.watch,
+                count=args.count,
+                output=args.output,
+                header=not args.noheader,
+            )
+        )
 
     # Lightweight sysfs snapshot: never opens the device, so handle it before
     # any UMD/luwen discovery.
