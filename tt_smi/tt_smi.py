@@ -161,6 +161,18 @@ def parse_args():
         action="store_true",
         help="Skip waiting for Ethernet training post reset.",
     )
+    parser.add_argument(
+        "--exporter",
+        default=False,
+        action="store_true",
+        help="Serve Prometheus metrics (sysfs only, never opens the device)",
+    )
+    parser.add_argument(
+        "--exporter-listen",
+        metavar="HOST:PORT",
+        default="127.0.0.1:9844",
+        help="Address for --exporter (default: 127.0.0.1:9844)",
+    )
     args = parser.parse_args()
     return args
 
@@ -232,6 +244,12 @@ def main():
             CMD_LINE_COLOR.ENDC,
         )
         sys.exit(1)
+
+    # Prometheus exporter: scrapes read sysfs only.
+    if args.exporter:
+        from tt_smi.prometheus_exporter import serve
+
+        sys.exit(serve(args.exporter_listen))
 
     # Lightweight sysfs snapshot: never opens the device, so handle it before
     # any UMD/luwen discovery.

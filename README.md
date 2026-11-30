@@ -449,6 +449,25 @@ $ tt-smi --sysfs
 
 Units are SI (°C, W, A, V, RPM, MHz). Fields the driver does not expose (for example GDDR temperatures) are not included; use `tt-smi -s` for the full report. The module (`tt_smi/sysfs_telemetry.py`) only uses the Python standard library, so monitoring scripts can import it directly.
 
+### Prometheus exporter (`--exporter`)
+
+`tt-smi --exporter` serves Prometheus metrics at `http://127.0.0.1:9844/metrics`; use `--exporter-listen HOST:PORT` to change the address. Each scrape reads sysfs/hwmon only, so it never opens the device and is safe to scrape next to a running workload. It needs no extra dependencies.
+
+Metrics carry the labels `device` and `bus_id`:
+
+- `tt_asic_temperature_celsius`, `tt_power_watts`, `tt_current_amperes`, `tt_vcore_volts`, `tt_fan_rpm`
+- `tt_aiclk_megahertz`, `tt_axiclk_megahertz`, `tt_arcclk_megahertz`
+- `tt_firmware_heartbeat`, `tt_thermal_trips`, `tt_device_processes`
+- the limits `tt_thermal_throttle_limit_celsius`, `tt_current_limit_amperes`, `tt_power_limit_watts` and `tt_vcore_max_volts`, when the driver exposes them
+- `tt_device_info{board_type,serial,fw_bundle_version,pcie_link}` and `tt_devices`
+
+```
+scrape_configs:
+  - job_name: tenstorrent
+    static_configs:
+      - targets: ["tt-host:9844"]
+```
+
 ## License
 
 Apache 2.0 - https://www.apache.org/licenses/LICENSE-2.0.txt
