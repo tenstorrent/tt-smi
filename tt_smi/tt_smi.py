@@ -108,6 +108,18 @@ def parse_args():
         help="Force no-tty behavior in the snapshot to stdout",
     )
     parser.add_argument(
+        "--sysfs",
+        default=False,
+        action="store_true",
+        help=(
+            "Print a lightweight JSON snapshot read only from the driver's "
+            "sysfs/hwmon files (ASIC temperature, power, current, voltage, fan, "
+            "clocks, firmware versions). Does not open the device: no UMD/luwen "
+            "init, no DMA buffer allocation, no ARC messages and no power state "
+            "change, so it is safe to poll frequently next to a running workload."
+        ),
+    )
+    parser.add_argument(
         "-glx_reset",
         "--galaxy_6u_trays_reset",
         default=False,
@@ -148,6 +160,18 @@ def parse_args():
         default=False,
         action="store_true",
         help="Skip waiting for Ethernet training post reset.",
+    )
+    parser.add_argument(
+        "--exporter",
+        default=False,
+        action="store_true",
+        help="Serve Prometheus metrics (sysfs only, never opens the device)",
+    )
+    parser.add_argument(
+        "--exporter-listen",
+        metavar="HOST:PORT",
+        default="127.0.0.1:9844",
+        help="Address for --exporter (default: 127.0.0.1:9844)",
     )
     args = parser.parse_args()
     return args
@@ -220,6 +244,19 @@ def main():
             CMD_LINE_COLOR.ENDC,
         )
         sys.exit(1)
+
+    # Prometheus exporter: scrapes read sysfs only.
+    if args.exporter:
+        from tt_smi.prometheus_exporter import serve
+
+        sys.exit(serve(args.exporter_listen))
+
+    # Lightweight sysfs snapshot: never opens the device, so handle it before
+    # any UMD/luwen discovery.
+    if args.sysfs:
+        from tt_smi.sysfs_telemetry import main_sysfs
+
+        sys.exit(main_sysfs(pretty=True))
 
     # Detect non-tty stdout, but allow users to override
     is_tty = sys.stdout.isatty() and not args.snapshot_no_tty
