@@ -352,28 +352,41 @@ jobs:
   mergeback:
     needs:
       - create-temp-branch
+      - versionchange
       - generate-release
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
-      contents: write
-      packages: write
       id-token: write
     steps:
-      - name: Checkout fun!
-        uses: actions/checkout@v4
+      - name: Get the release-pr token
+        id: release_pr_token
+        timeout-minutes: 10
+        uses: tenstorrent/.github/actions/vault-secrets@8909e7247ace56b203bb0db68cc9dc8fd095c6bc # vault-secrets-v1.1.0
         with:
-          # Note: you want the original ref, we are merging back
-          #ref: ${{ github.ref }}"
-          fetch-tags: true
-          fetch-depth: 0
-      - name: Merge back
+          role: release
+          github-token: release-pr
+      - name: Open pull request
+        env:
+          GH_TOKEN: ${{ steps.release_pr_token.outputs.token }}
+          BRANCH: ${{ needs.create-temp-branch.outputs.temp_branch_ref }}
+          VERSION: ${{ needs.versionchange.outputs.package_version_new }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          git log -3 --oneline
-          git rebase origin/${{ needs.create-temp-branch.outputs.temp_branch_ref }}
-          git pull --rebase
-          git log -3 --oneline
-          git push
-          git push origin --delete ${{ needs.create-temp-branch.outputs.temp_branch_ref }}
+          url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
+            --title "chore(release): v$VERSION" \
+            --body "Brings the version bump and changelog of v$VERSION back to main. Release run: $RUN_URL")
+          echo "::notice title=Pull request::$url"
+      - name: Revoke the release-pr token
+        if: always() && steps.release_pr_token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.release_pr_token.outputs.token }}
+        run: |
+          curl -fsS --max-time 30 -X DELETE \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/installation/token \
+            || echo "::warning::Token revoke failed, the token ends within 1 hour."
 
   ###
   # Publish TEST PyPi
