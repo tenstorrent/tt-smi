@@ -1,3 +1,16 @@
+tt-smi (6.8.2) resolute; urgency=medium
+
+  [ Aleksa Markovic ]
+  * Remove usage of get_arc_telemetry_reader()
+
+  [ Jonathan Baker ]
+  * ci: read the Debian package signing key from the OSPO Vault in build-deb; drop the unused key import in pyinstaller (OSPO-825)
+
+  [ Tenstorrent Releases ]
+  * pyproject.toml- updating version to 6.8.2
+
+ -- Tenstorrent Releases <releases@tenstorrent.com>  Tue, 08 Dec 2026 19:14:07 +0000
+
 tt-smi (6.8.1) resolute; urgency=medium
 
   [ Zakhary Kaplan ]
