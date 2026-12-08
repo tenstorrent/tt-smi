@@ -375,7 +375,7 @@ jobs:
         run: |
           url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
             --title "chore(release): v$VERSION" \
-            --body "Brings the version bump and changelog of v$VERSION back to main. Release run: $RUN_URL")
+            --body "Brings the version bump and changelog of v$VERSION back to main. Merge with \"Create a merge commit\" so the v$VERSION tag stays on main. Release run: $RUN_URL")
           echo "::notice title=Pull request::$url"
       - name: Revoke the release-pr token
         if: always() && steps.release_pr_token.outputs.token != ''
