@@ -630,5 +630,5 @@ def discover(options=None):
         options = constants.get_default_discovery_options()
     cluster_descriptor, devices = TopologyDiscovery.discover(options=options)
     for device in devices.values():
-        device.set_power_state(TTDevice.PowerState.IDLE)
+        device.set_power_state(TTDevice.PowerState.LOW)
     return cluster_descriptor, devices
