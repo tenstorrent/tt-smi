@@ -108,6 +108,18 @@ def parse_args():
         help="Force no-tty behavior in the snapshot to stdout",
     )
     parser.add_argument(
+        "--sysfs",
+        default=False,
+        action="store_true",
+        help=(
+            "Print a lightweight JSON snapshot read only from the driver's "
+            "sysfs/hwmon files (ASIC temperature, power, current, voltage, fan, "
+            "clocks, firmware versions). Does not open the device: no UMD/luwen "
+            "init, no DMA buffer allocation, no ARC messages and no power state "
+            "change, so it is safe to poll frequently next to a running workload."
+        ),
+    )
+    parser.add_argument(
         "-glx_reset",
         "--galaxy_6u_trays_reset",
         default=False,
@@ -220,6 +232,13 @@ def main():
             CMD_LINE_COLOR.ENDC,
         )
         sys.exit(1)
+
+    # Lightweight sysfs snapshot: never opens the device, so handle it before
+    # any UMD/luwen discovery.
+    if args.sysfs:
+        from tt_smi.sysfs_telemetry import main_sysfs
+
+        sys.exit(main_sysfs(pretty=True))
 
     # Detect non-tty stdout, but allow users to override
     is_tty = sys.stdout.isatty() and not args.snapshot_no_tty
