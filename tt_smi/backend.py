@@ -146,15 +146,16 @@ class TTSMIBackend:
 
     def save_logs_to_file(self, result_filename: str = ""):
         """Save log for smi snapshots"""
-        time_now = datetime.datetime.now()
-        date_string = time_now.strftime("%m-%d-%Y_%H:%M:%S")
-        if not os.path.exists(LOG_FOLDER):
-            init_logging(LOG_FOLDER)
-        log_filename = f"{LOG_FOLDER}{date_string}_results.json"
         if result_filename:
             dir_path = os.path.dirname(os.path.realpath(result_filename))
             Path(dir_path).mkdir(parents=True, exist_ok=True)
             log_filename = result_filename
+        else:
+            time_now = datetime.datetime.now()
+            date_string = time_now.strftime("%m-%d-%Y_%H:%M:%S")
+            if not os.path.exists(LOG_FOLDER):
+                init_logging(LOG_FOLDER)
+            log_filename = f"{LOG_FOLDER}{date_string}_results.json"
 
         clean_json = self.get_logs_json()
         with open(log_filename, "w") as f:
