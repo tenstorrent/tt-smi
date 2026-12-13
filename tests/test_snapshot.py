@@ -5,6 +5,8 @@ import json
 import pytest
 import subprocess
 
+from tt_smi.backend import TTSMIBackend
+
 
 @pytest.fixture(scope="function")
 def snapshot(backend) -> dict:
@@ -177,3 +179,16 @@ class TestSnapshot:
         )
         log_json = json.loads(result.stdout)
         assert isinstance(log_json, dict)
+
+
+def test_save_snapshot_to_explicit_path_without_default_directory(tmp_path, monkeypatch):
+    # Simulate a home location where a default log directory cannot be created.
+    unavailable_home = tmp_path / "home"
+    unavailable_home.touch()
+    monkeypatch.setattr("tt_smi.backend.LOG_FOLDER", f"{unavailable_home}/tt_smi_logs/")
+    backend = TTSMIBackend.__new__(TTSMIBackend)
+    monkeypatch.setattr(backend, "get_logs_json", lambda: '{"device_info": []}')
+    output = tmp_path / "reports" / "snapshot.json"
+
+    assert backend.save_logs_to_file(str(output)) == str(output)
+    assert json.loads(output.read_text()) == {"device_info": []}
