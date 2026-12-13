@@ -3,6 +3,7 @@
 
 """Textual TUI: layout, tables, telemetry worker, and Rich formatting for TT-SMI."""
 
+import os
 import time
 from importlib.resources import files
 from importlib.metadata import version
@@ -391,7 +392,10 @@ class TTSMI(App):
     def format_process_rows(self) -> List[List[Text]]:
         """Format process rows"""
         all_rows = []
+        current_pid = os.getpid()
         for proc in self.backend.device_processes:
+            if proc["pid"] == current_pid:
+                continue
             row = [
                 Text(f"{proc['pid']}", style=self.text_theme["yellow_bold"], justify="center"),
                 Text(f"{proc['user']}", style=self.text_theme["text_green"], justify="left"),
