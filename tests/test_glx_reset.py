@@ -1,0 +1,155 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for the chip recount in tt-smi -glx_reset (sysfs and ioctls faked, no hardware)."""
+
+import os
+import shutil
+
+import pytest
+
+from tt_smi import reset
+
+# BH Galaxy: tray 1 = bus 0x0X, tray 2 = 0x4X, tray 3 = 0xcX, tray 4 = 0x8X.
+GALAXY_BDFS = [
+    f"0000:{base + i:02x}:00.0"
+    for base in (0x00, 0x40, 0x80, 0xC0)
+    for i in range(1, 9)
+]
+# PCI_COMMAND (config bytes 4-5): bit 6 is tt-kmd's reset marker, set by USER_RESET.
+CMD_CLEAR = b"\x00\x00"
+CMD_MARKER = b"\x40\x00"
+
+
+def add_chip(sysfs, index, bdf):
+    dev = sysfs / "devices" / bdf
+    (dev / "tenstorrent" / f"tenstorrent!{index}").mkdir(parents=True)
+    (dev / "vendor").write_text("0x1e52\n")
+    (dev / "device").write_text("0xb140\n")
+    (dev / "config").write_bytes(b"\x52\x1e\x40\xb1" + CMD_CLEAR)
+    os.symlink(sysfs / "drivers" / "tenstorrent", dev / "driver")
+
+
+def set_marker(galaxy, bdfs, on):
+    for bdf in bdfs:
+        (galaxy / "devices" / bdf / "config").write_bytes(
+            b"\x52\x1e\x40\xb1" + (CMD_MARKER if on else CMD_CLEAR)
+        )
+
+
+@pytest.fixture
+def fake_galaxy(tmp_path, monkeypatch):
+    """Fake sysfs with 32 chips (device nodes 0-31) and every hardware step stubbed out."""
+    (tmp_path / "drivers" / "tenstorrent").mkdir(parents=True)
+    (tmp_path / "dev").mkdir()
+    for index, bdf in enumerate(GALAXY_BDFS):
+        add_chip(tmp_path, index, bdf)
+        (tmp_path / "dev" / str(index)).touch()
+    monkeypatch.setattr(reset, "SYSFS_PCI", str(tmp_path))
+    monkeypatch.setattr(reset, "DEV_TENSTORRENT", str(tmp_path / "dev"))
+    monkeypatch.setattr(reset, "pci_scan", lambda: list(range(32)))
+    monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", lambda *a: None)
+    monkeypatch.setattr(reset, "should_use_secondary_bus_reset", lambda g: False)
+    monkeypatch.setattr(reset, "GLX_RECOUNT_TIMEOUT_S", 0)
+    ioctls = []
+    monkeypatch.setattr(
+        reset,
+        "parallel_reset_device_ioctl",
+        lambda ids, flag: ioctls.append((flag, list(ids))) or [],
+    )
+    monkeypatch.setattr(
+        reset.time, "sleep", lambda s: pytest.fail("fixed sleep in the reset")
+    )
+    return tmp_path, ioctls
+
+
+def run_reset():
+    with pytest.raises(SystemExit) as exc:
+        reset.glx_6u_trays_reset(reinit=False, print_status=False)
+    return exc.value.code
+
+
+@pytest.fixture
+def galaxy(fake_galaxy):
+    return fake_galaxy[0]
+
+
+@pytest.fixture
+def post_reset_ids(fake_galaxy):
+    """POST_RESET calls so far, one list of device nodes per call."""
+    ioctls = fake_galaxy[1]
+    return lambda: [
+        ids for flag, ids in ioctls if flag == reset.IoctlResetFlags.POST_RESET
+    ]
+
+
+def test_all_chips_back_posts_reset_once_each(post_reset_ids):
+    assert run_reset() == 0
+    assert post_reset_ids() == [list(range(32))]
+
+
+def test_post_reset_waits_until_every_chip_cleared_its_reset_marker(
+    galaxy, post_reset_ids, monkeypatch
+):
+    set_marker(galaxy, GALAXY_BDFS, True)
+    monkeypatch.setattr(reset, "GLX_RECOUNT_TIMEOUT_S", 120)
+    seen = []
+
+    def clear_some_more(seconds):
+        seen.append(seconds)
+        set_marker(galaxy, GALAXY_BDFS[: 8 * len(seen)], False)
+
+    monkeypatch.setattr(reset.time, "sleep", clear_some_more)
+    assert run_reset() == 0
+    assert seen == [1, 1, 1, 1]
+    assert post_reset_ids() == [list(range(32))]
+
+
+def test_chip_that_never_returns_is_named_by_bdf_and_tray(
+    galaxy, post_reset_ids, capsys
+):
+    (galaxy / "devices" / "0000:47:00.0" / "config").write_bytes(b"\xff\xff\xff\xff")
+    assert run_reset() == reset.GLX_EXIT_CHIPS_MISSING
+    out = capsys.readouterr().out
+    assert "0000:47:00.0 (tray 2)" in out
+    assert "Only 31/32 chips back." in out
+    assert post_reset_ids() == [[i for i in range(32) if i != 14]]
+
+
+def test_chip_that_never_clears_the_reset_marker_is_named(
+    galaxy, post_reset_ids, capsys
+):
+    set_marker(galaxy, ["0000:47:00.0"], True)
+    assert run_reset() == reset.GLX_EXIT_CHIPS_MISSING
+    assert "0000:47:00.0 (tray 2)" in capsys.readouterr().out
+    assert 14 not in post_reset_ids()[0]
+
+
+def test_chip_without_its_device_file_yet_is_not_sent_post_reset(
+    galaxy, post_reset_ids, capsys
+):
+    (galaxy / "dev" / "14").unlink()
+    assert run_reset() == reset.GLX_EXIT_CHIPS_MISSING
+    assert "0000:47:00.0 (tray 2)" in capsys.readouterr().out
+    assert 14 not in post_reset_ids()[0]
+
+
+def test_missing_tray_names_all_its_chips(galaxy, post_reset_ids, capsys):
+    tray_3 = [b for b in GALAXY_BDFS if int(b[5:7], 16) & 0xF0 == 0xC0]
+    for bdf in tray_3:
+        (galaxy / "devices" / bdf / "driver").unlink()
+    assert run_reset() == reset.GLX_EXIT_CHIPS_MISSING
+    out = capsys.readouterr().out
+    assert all(f"{bdf} (tray 3)" in out for bdf in tray_3)
+    assert "Only 24/32 chips back." in out
+    assert len(post_reset_ids()[0]) == 24
+
+
+def test_chip_already_off_the_bus_before_the_reset_is_named(
+    galaxy, post_reset_ids, capsys
+):
+    shutil.rmtree(galaxy / "devices" / "0000:86:00.0")
+    assert run_reset() == reset.GLX_EXIT_CHIPS_MISSING
+    out = capsys.readouterr().out
+    assert "0000:86:00.0 (tray 4)" in out
+    assert "Only 31/32 chips back." in out
+    assert len(post_reset_ids()[0]) == 31

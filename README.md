@@ -371,13 +371,14 @@ There are several options available for resetting Galaxy 6U trays.
 tt-smi -glx_reset
  Resetting WH Galaxy trays with reset command...
 Executing command: sudo ipmitool raw 0x30 0x8B 0xF 0xFF 0x3 0xF
-Waiting for 30 seconds: 30
-Driver loaded
+Recount after reset: 32/32 chips present
  Re-initializing boards after reset....
  Detected Chips: 32
  Re-initialized 32 boards after reset. Exiting...
 ```
 This prefers `ipmitool raw 0x30 0x8B 0xF 0xFF 0x3 0xF` (no PCIe retimer reset). If that command fails — including older BMCs that reject it with `rsp=0xc9` (Parameter out of range) — tt-smi prints an error and falls back to the legacy `0x0` retimer reset so the trays still reset. BMC firmware v0.05.22 or later is required for the no-retimer path.
+
+After the reset, tt-smi recounts the chips every second for up to 120 s, sends POST_RESET to each chip that came back, and exits with code 4 if fewer than 32 did, naming each missing chip by PCI BDF and tray.
 To identify the correct tray number for resetting specific devices, users can run `tt-smi -glx_list_tray_to_device / --galaxy_6u_list_tray_to_device`. This command displays a mapping table that shows the relationship between tray numbers, tray bus IDs, and the corresponding PCI device IDs, making it easier to target the appropriate devices for reset operations. Note that this command should not be run in a virtual machine (VM) environment as it requires direct hardware access to the Galaxy system.
 
 ```

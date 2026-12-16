@@ -8,6 +8,7 @@ Device-selection parsing for ``-r`` / ``--reset`` lives in
 :mod:`tt_smi.device_input`; this module focuses on the reset mechanism itself.
 """
 
+import glob
 import os
 import subprocess
 import sys
@@ -20,18 +21,19 @@ from tt_tools_common.reset_common.wh_reset import WHChipReset
 from tt_tools_common.reset_common.bh_reset import BHChipReset
 from tt_smi.utils import (
     discover,
+    galaxy_tray,
     get_dev_id_from_bdf,
     get_driver_version,
     is_driver_version_at_least,
     IoctlResetFlags,
     reset_device_ioctl,
 )
+from tt_smi import constants
 from tt_smi.constants import get_default_discovery_options
 from tt_smi.device_input import SmiDeviceInput, SmiDeviceTargetKind
 from pyluwen import (
     PciChip,
     pci_scan,
-    run_ubb_wait_for_driver_load,
 )
 from tt_umd import (
     WarmReset,
@@ -47,6 +49,11 @@ MINIMUM_DRIVER_VERSION_GALAXY_SECONDARY_BUS_RESET = "2.7.0"
 MINIMUM_BMC_VERSION_NO_RETIMER_RESET = "0.05.22"
 GLX_IPMI_OP_MODE_WITH_RETIMER = "0x0"
 GLX_IPMI_OP_MODE_NO_RETIMER = "0x3"
+GLX_EXPECTED_CHIPS = 32
+GLX_EXIT_CHIPS_MISSING = 4
+GLX_RECOUNT_TIMEOUT_S = 120
+SYSFS_PCI = "/sys/bus/pci"
+DEV_TENSTORRENT = "/dev/tenstorrent"
 
 
 def _ipmi_output_is_param_out_of_range(output: str) -> bool:
@@ -174,16 +181,6 @@ def parallel_reset_device_ioctl(device_ids: List[int], flag: int) -> List[int]:
     return failed
 
 
-def timed_wait(seconds):
-    print("\033[93mWaiting for {} seconds: 0\033[0m".format(seconds), end='')
-    sys.stdout.flush()
-
-    for i in range(1, seconds + 1):
-        time.sleep(1)
-        print("\r\033[93mWaiting for {} seconds: {}\033[0m".format(seconds, i), end='')
-        sys.stdout.flush()
-    print()
-
 # Keep this function for now, but it's not used anywhere in the codebase. 
 # It is the check that is used in Funtest for Galaxy systems and we might need to reference it later.
 def check_wh_galaxy_eth_link_status(devices):
@@ -222,33 +219,6 @@ def check_wh_galaxy_eth_link_status(devices):
                 CMD_LINE_COLOR.ENDC,
             )
         raise Exception("WH Galaxy Ethernet link errors detected!")
-
-def umd_ubb_wait_for_driver_load():
-    """
-    Wait for the driver to reload for UMD, try 100 times.
-    Similar to luwen's ubb_wait_for_driver_load but uses PCIDevice.enumerate_devices.
-    """
-    attempts = 0
-    expected_chip_count = 32
-
-    while attempts < 100:
-        device_count = 0
-        try:
-            devices = PCIDevice.enumerate_devices()
-            device_count = len(devices)
-            if device_count == expected_chip_count:
-                print(f"Driver loaded with {device_count} devices")
-                return
-        except Exception:
-            pass
-
-        print(f"Waiting for driver load ... {attempts} seconds (found {device_count} devices)")
-        time.sleep(1)
-        attempts += 1
-
-    raise Exception(
-        f"Driver not loaded with {expected_chip_count} devices after 100 seconds... giving up"
-    )
 
 def umd_pci_warm_reset(
     reset_input: SmiDeviceInput,
@@ -407,6 +377,52 @@ def pci_board_reset(
             sys.exit(1)
 
 
+def _glx_chips() -> tuple:
+    """Tenstorrent chips in sysfs: ({BDF: PCI device id} of every chip listed,
+    {BDF: /dev/tenstorrent index} of the chips that are back). A chip is back when its
+    config space answers (not all ones), the driver is bound, it has a device node and
+    PCI_COMMAND bit 6 is clear: tt-kmd's USER_RESET sets that bit as the reset marker
+    and POST_RESET fails while it is still set."""
+    known, present = {}, {}
+    for path in glob.glob(os.path.join(SYSFS_PCI, "devices", "*")):
+        bdf = os.path.basename(path)
+        try:
+            with open(os.path.join(path, "vendor")) as f:
+                if f.read().strip() != "0x1e52":
+                    continue
+            with open(os.path.join(path, "device")) as f:
+                known[bdf] = f.read().strip()
+            with open(os.path.join(path, "config"), "rb") as f:
+                config = f.read(6)
+            if config[:2] != b"\x52\x1e" or int.from_bytes(config[4:6], "little") & 0x40:
+                continue
+            driver = os.readlink(os.path.join(path, "driver"))
+            nodes = glob.glob(os.path.join(path, "tenstorrent", "tenstorrent!*"))
+            if os.path.basename(driver) == "tenstorrent" and nodes:
+                index = int(os.path.basename(nodes[0]).split("!")[1])
+                # udev creates the device file a moment after the sysfs entry
+                if os.path.exists(os.path.join(DEV_TENSTORRENT, str(index))):
+                    present[bdf] = index
+        except (OSError, ValueError):
+            continue
+    return known, present
+
+
+def _wait_for_glx_chips() -> tuple:
+    """Recount every second until GLX_EXPECTED_CHIPS are back, or GLX_RECOUNT_TIMEOUT_S
+    passes. Returns what _glx_chips returns."""
+    deadline = time.monotonic() + GLX_RECOUNT_TIMEOUT_S
+    shown = None
+    while True:
+        known, present = _glx_chips()
+        if len(present) != shown:
+            shown = len(present)
+            print(f"Recount after reset: {shown}/{GLX_EXPECTED_CHIPS} chips present")
+        if shown >= GLX_EXPECTED_CHIPS or time.monotonic() >= deadline:
+            return known, present
+        time.sleep(1)
+
+
 def glx_6u_trays_reset(
     reinit: bool = True,
     ubb_num: str = "0xF",
@@ -420,9 +436,11 @@ def glx_6u_trays_reset(
     Reset the ASICs on the galaxy systems with the following steps:
     1. Perform USER_RESET ioctl on all chips
     2. Reset the trays with IPMI (op_mode 0x3, no PCIe retimer)
-    3. Wait for 30s
-    4. Perform POST_RESET ioctl on all chips
+    3. Recount every second, up to 120 s, until all 32 chips are back
+       (config answers, driver bound, reset marker cleared)
+    4. Perform POST_RESET ioctl on the chips that are back
     5. Reinit all chips
+    Exits GLX_EXIT_CHIPS_MISSING (4) naming each chip not back, by BDF and tray.
 
     Args:
         reinit: Whether to reinitialize the chips after reset.
@@ -457,6 +475,7 @@ def glx_6u_trays_reset(
         device_ids = list(PCIDevice.enumerate_devices())
     else:
         device_ids = pci_scan()
+    known_before, _ = _glx_chips()
 
     if should_use_secondary_bus_reset(True):
         print(
@@ -490,22 +509,16 @@ def glx_6u_trays_reset(
     # IPMI reset without PCIe retimer (BMC v0.05.22+). Do not fall back to
     # op_mode 0x0 — that asserts RST_RETIMER_PERST_N and can drop NVMe.
     run_galaxy_ipmi_reset(ubb_num, dev_num, op_mode, reset_time)
-    timed_wait(30)
-    # This function waits for all 32 chips to reappear on the bus.
-    run_ubb_wait_for_driver_load()
+    known, present = _wait_for_glx_chips()
 
-    # Issue POST_RESET ioctl on all devices after they reappear
-    if use_umd:
-        post_reset_ids = list(PCIDevice.enumerate_devices())
-    else:
-        post_reset_ids = pci_scan()
+    # Issue POST_RESET ioctl on the devices that came back
     print(
         CMD_LINE_COLOR.BLUE,
-        f"Issuing POST_RESET on {len(post_reset_ids)} devices after IPMI reset...",
+        f"Issuing POST_RESET on {len(present)} devices after IPMI reset...",
         CMD_LINE_COLOR.ENDC,
     )
     post_reset_failed = parallel_reset_device_ioctl(
-        post_reset_ids, IoctlResetFlags.POST_RESET
+        sorted(present.values()), IoctlResetFlags.POST_RESET
     )
     for interface_id in post_reset_failed:
         print(
@@ -513,6 +526,39 @@ def glx_6u_trays_reset(
             f"Error: POST_RESET failed for device /dev/tenstorrent/{interface_id}.",
             CMD_LINE_COLOR.ENDC,
         )
+
+    known.update(known_before)
+    ubb_bus_ids = (
+        constants.WH_UBB_BUS_IDS
+        if "0x401e" in known.values()
+        else constants.BH_UBB_BUS_IDS
+    )
+    missing = set(known) - set(present)
+    if len(present) < GLX_EXPECTED_CHIPS and "0x401e" not in known.values():
+        # A chip already off the bus before the reset is in neither list: derive
+        # it from the tray layout, 8 chips per tray at bus base + 1..8. Blackhole
+        # only: the Wormhole Galaxy's chip addresses are not assumed.
+        domain = next(iter(known), "0000:").split(":")[0]
+        missing |= {
+            f"{domain}:{base + i:02x}:00.0"
+            for base in ubb_bus_ids.values()
+            for i in range(1, 9)
+        } - set(present)
+    missing = sorted(missing)
+    for bdf in missing:
+        tray = galaxy_tray(int(bdf.split(":")[1], 16), ubb_bus_ids)
+        print(
+            CMD_LINE_COLOR.RED,
+            f"Error: chip {bdf} (tray {tray}) did not come back (or kept its reset marker) after reset.",
+            CMD_LINE_COLOR.ENDC,
+        )
+    if missing or len(present) < GLX_EXPECTED_CHIPS:
+        print(
+            CMD_LINE_COLOR.RED,
+            f"Only {len(present)}/{GLX_EXPECTED_CHIPS} chips back.",
+            CMD_LINE_COLOR.ENDC,
+        )
+        sys.exit(GLX_EXIT_CHIPS_MISSING)
     if post_reset_failed:
         sys.exit(1)
 
