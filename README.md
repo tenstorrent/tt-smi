@@ -105,7 +105,7 @@ Running tt-smi with the ```-h, --help``` flag displays the help text.
 
 ```
 $ tt-smi -h
-usage: tt-smi [-h] [-l] [-v] [-s] [-ls] [-f [snapshot filename]] [-c] [-r [TARGETS ...]] [--snapshot_no_tty] [-glx_reset] [-glx_reset_auto] [-glx_list_tray_to_device] [--no_reinit] [--use_luwen]
+usage: tt-smi [-h] [-l] [-v] [-s] [-ls] [-f [snapshot filename]] [-c] [-r [TARGETS ...]] [--snapshot_no_tty] [-glx_reset] [-glx_reset_auto] [-glx_list_tray_to_device] [--no_reinit] [--use_luwen] [--sysfs]
 
 Tenstorrent System Management Interface (TT-SMI) is a command line utility to interact with all Tenstorrent devices on host. The main objective of TT-SMI is to provide a simple and easy-to-use
 interface to display devices, device telemetry, and system information. TT-SMI is also used to issue board-level resets.
@@ -130,6 +130,8 @@ options:
                         List the mapping of devices to trays on the galaxy
   --no_reinit           Don't detect devices post reset
   --use_luwen           Use deprecated Luwen driver instead of UMD (default).
+  --sysfs               Print a lightweight JSON snapshot read only from the driver's sysfs/hwmon files. Does not open the device: no UMD/luwen init, no DMA buffer
+                        allocation, no ARC messages and no power state change.
   ```
 
 These options will be discussed in more detail in the following sections.
@@ -420,6 +422,32 @@ $ tt-smi -s
             "Kernel": "5.15.0-130-generic",
         .........
 ```
+
+### Lightweight sysfs snapshot (`--sysfs`)
+
+`tt-smi -s` opens every device through UMD, and opening a device allocates a host DMA buffer. That is fine for an occasional snapshot, but a monitoring loop that runs `tt-smi -s` every few seconds next to a running workload pays for a full device open each time, and on a host with fragmented memory every call can log a kernel `page allocation failure: order:8` warning.
+
+For frequent polling, use `--sysfs`. It reads only the values the kernel driver (tt-kmd) already publishes under `/sys/class/tenstorrent/*` and its `hwmon` device: ASIC temperature, power, current, core voltage, fan speed, AI/AXI/ARC clocks, heartbeat, thermal trip count, firmware versions, PCIe link, the processes that hold each device open, and the driver's power-policy parameters. It never opens `/dev/tenstorrent/*`, so there is no UMD or luwen init, no DMA buffer, no ARC message and no power-state change.
+
+```
+$ tt-smi --sysfs
+{
+    "time": "2026-11-30T10:44:52.658065",
+    "source": "sysfs",
+    "driver": {"version": "2.11.0", "parameters": {"power_policy": "N", "idle_power_down_grace_ms": "5000"}},
+    "device_info": [
+        {
+            "board_info": {"bus_id": "0000:01:00.0", "dev_id": 0, "board_type": "p150a", "fw_bundle_version": "18.10.0.0", ...},
+            "telemetry": {"aiclk": 1350, "axiclk": 960, "arcclk": 800, "current": 106.0, "fan_speed": 2711.0,
+                          "voltage": 0.858, "power": 90.0, "asic_temperature": 68.99, "heartbeat": 4768768, "therm_trip_count": 0},
+            "limits": {"tdc_limit": 200.0, "vdd_max": 0.9, "thm_limit_throttle": 90.0},
+            ...
+        }
+    ]
+}
+```
+
+Units are SI (°C, W, A, V, RPM, MHz). Fields the driver does not expose (for example GDDR temperatures) are not included; use `tt-smi -s` for the full report. The module (`tt_smi/sysfs_telemetry.py`) only uses the Python standard library, so monitoring scripts can import it directly.
 
 ## License
 
