@@ -50,6 +50,10 @@ def fake_galaxy(tmp_path, monkeypatch):
     monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", lambda *a: None)
     monkeypatch.setattr(reset, "should_use_secondary_bus_reset", lambda g: False)
     monkeypatch.setattr(reset, "GLX_RECOUNT_TIMEOUT_S", 0)
+    monkeypatch.setattr(reset, "GLX_LAST_RECOUNT_TIMEOUT_S", 0)
+    monkeypatch.setattr(reset, "GLX_RESCAN_TIMEOUT_S", 0)
+    monkeypatch.setattr(reset, "GLX_ARC_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(reset, "_rescan_pci", lambda: None)
     ioctls = []
     monkeypatch.setattr(
         reset,
@@ -60,6 +64,23 @@ def fake_galaxy(tmp_path, monkeypatch):
         reset.time, "sleep", lambda s: pytest.fail("fixed sleep in the reset")
     )
     return tmp_path, ioctls
+
+
+def beat_function(galaxy, bdfs):
+    """Give these chips a tt_heartbeat file; each call of the result moves them all."""
+    paths = [
+        galaxy / f"devices/{bdf}/tenstorrent/tenstorrent!{GALAXY_BDFS.index(bdf)}"
+        for bdf in bdfs
+    ]
+    count = iter(range(10**6))
+
+    def beat(*_):
+        n = str(next(count))
+        for path in paths:
+            (path / "tt_heartbeat").write_text(n)
+
+    beat()
+    return beat
 
 
 def run_reset():
@@ -104,6 +125,59 @@ def test_post_reset_waits_until_every_chip_cleared_its_reset_marker(
     assert post_reset_ids() == [list(range(32))]
 
 
+def test_chip_lost_by_the_first_reset_is_brought_back_by_the_second(
+    galaxy, post_reset_ids, monkeypatch, capsys
+):
+    config = galaxy / "devices" / "0000:42:00.0" / "config"
+    alive = config.read_bytes()
+    resets = []
+
+    def ipmi_reset(*args):
+        resets.append(args)
+        config.write_bytes(b"\xff" * 6 if len(resets) == 1 else alive)
+
+    monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", ipmi_reset)
+    assert run_reset() == 0
+    assert len(resets) == 2
+    assert post_reset_ids() == [[i for i in range(32) if i != 9], list(range(32))]
+    out = capsys.readouterr().out
+    assert "0000:42:00.0 (tray 2)" in out
+    assert "Resetting again (try 2 of 3)" in out
+
+
+def test_failed_post_reset_is_reset_again_and_fails_after_the_last_try(
+    fake_galaxy, monkeypatch
+):
+    calls = []
+
+    def ioctl(ids, flag):
+        calls.append(flag)
+        return [9] if flag == reset.IoctlResetFlags.POST_RESET else []
+
+    monkeypatch.setattr(reset, "parallel_reset_device_ioctl", ioctl)
+    assert run_reset() == 1
+    assert calls.count(reset.IoctlResetFlags.POST_RESET) == reset.GLX_RESET_TRIES
+
+
+@pytest.mark.parametrize("answers_after_reset, code", [(2, 0), (99, 1)])
+def test_silent_arc_is_reset_again(
+    galaxy, monkeypatch, capsys, answers_after_reset, code
+):
+    silent = beat_function(galaxy, ["0000:c3:00.0"])
+    others = beat_function(galaxy, [b for b in GALAXY_BDFS if b != "0000:c3:00.0"])
+    resets = []
+    monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", lambda: resets.append(1))
+    monkeypatch.setattr(
+        reset.time,
+        "sleep",
+        lambda s: others() or len(resets) >= answers_after_reset and silent(),
+    )
+    assert run_reset() == code
+    assert len(resets) == min(answers_after_reset, reset.GLX_RESET_TRIES)
+    out = capsys.readouterr().out
+    assert "chip 0000:c3:00.0 (tray 3) ARC does not answer" in out
+
+
 def test_chip_that_never_returns_is_named_by_bdf_and_tray(
     galaxy, post_reset_ids, capsys
 ):
@@ -112,7 +186,7 @@ def test_chip_that_never_returns_is_named_by_bdf_and_tray(
     out = capsys.readouterr().out
     assert "0000:47:00.0 (tray 2)" in out
     assert "Only 31/32 chips back." in out
-    assert post_reset_ids() == [[i for i in range(32) if i != 14]]
+    assert post_reset_ids() == [[i for i in range(32) if i != 14]] * 3
 
 
 def test_chip_that_never_clears_the_reset_marker_is_named(
@@ -144,6 +218,18 @@ def test_missing_tray_names_all_its_chips(galaxy, post_reset_ids, capsys):
     assert len(post_reset_ids()[0]) == 24
 
 
+def test_chip_off_the_bus_is_found_by_a_rescan_before_the_reset(
+    galaxy, post_reset_ids, monkeypatch
+):
+    shutil.rmtree(galaxy / "devices" / "0000:86:00.0")
+    index = GALAXY_BDFS.index("0000:86:00.0")
+    monkeypatch.setattr(
+        reset, "_rescan_pci", lambda: add_chip(galaxy, index, "0000:86:00.0")
+    )
+    assert run_reset() == 0
+    assert post_reset_ids() == [list(range(32))]
+
+
 def test_chip_already_off_the_bus_before_the_reset_is_named(
     galaxy, post_reset_ids, capsys
 ):
@@ -153,3 +239,44 @@ def test_chip_already_off_the_bus_before_the_reset_is_named(
     assert "0000:86:00.0 (tray 4)" in out
     assert "Only 31/32 chips back." in out
     assert len(post_reset_ids()[0]) == 31
+
+
+def test_chip_without_heartbeat_file_is_silent_when_others_have_one(
+    galaxy, monkeypatch, capsys
+):
+    monkeypatch.setattr(reset.time, "sleep", beat_function(galaxy, GALAXY_BDFS[:31]))
+    assert run_reset() == 1
+    out = capsys.readouterr().out
+    assert f"chip {GALAXY_BDFS[31]} (tray 3) ARC does not answer" in out
+    assert out.count("ARC does not answer") == reset.GLX_RESET_TRIES
+
+
+def test_ioctl_on_a_vanished_chip_counts_as_failed(monkeypatch):
+    def ioctl(interface_id, flag):
+        if interface_id == 3:
+            raise OSError(19, "No such device")
+        return True
+
+    monkeypatch.setattr(reset, "reset_device_ioctl", ioctl)
+    assert reset.parallel_reset_device_ioctl([1, 2, 3], 0) == [3]
+
+
+def test_wormhole_keeps_the_30_s_wait_and_skips_the_arc_check(galaxy, monkeypatch):
+    for bdf in GALAXY_BDFS:
+        (galaxy / "devices" / bdf / "device").write_text("0x401e\n")
+    beat_function(galaxy, GALAXY_BDFS)
+    slept = []
+    monkeypatch.setattr(reset.time, "sleep", slept.append)
+    assert run_reset() == 0
+    assert slept == [30]
+
+
+def test_chips_back_at_other_addresses_are_not_missing(galaxy, monkeypatch):
+    def ipmi_reset():
+        old = galaxy / "devices" / GALAXY_BDFS[31]
+        if old.exists():
+            shutil.rmtree(old)
+            add_chip(galaxy, 31, "0000:c9:00.0")
+
+    monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", ipmi_reset)
+    assert run_reset() == 0

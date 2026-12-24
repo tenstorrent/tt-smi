@@ -21,7 +21,6 @@ from tt_tools_common.reset_common.wh_reset import WHChipReset
 from tt_tools_common.reset_common.bh_reset import BHChipReset
 from tt_smi.utils import (
     discover,
-    galaxy_tray,
     get_dev_id_from_bdf,
     get_driver_version,
     is_driver_version_at_least,
@@ -51,7 +50,14 @@ GLX_IPMI_OP_MODE_WITH_RETIMER = "0x0"
 GLX_IPMI_OP_MODE_NO_RETIMER = "0x3"
 GLX_EXPECTED_CHIPS = 32
 GLX_EXIT_CHIPS_MISSING = 4
-GLX_RECOUNT_TIMEOUT_S = 120
+GLX_RESET_TRIES = 3
+# Chips are back within seconds of the reset. A chip still missing after 15 s gets
+# another reset; the last try waits longer before the reset is called failed.
+GLX_RECOUNT_TIMEOUT_S = 15
+GLX_LAST_RECOUNT_TIMEOUT_S = 120
+GLX_WORMHOLE_WAIT_S = 30  # Wormhole firmware boots slower: up to 90 s on a Galaxy
+GLX_RESCAN_TIMEOUT_S = 5
+GLX_ARC_TIMEOUT_S = 3  # a running ARC moves its heartbeat about 10 times a second
 SYSFS_PCI = "/sys/bus/pci"
 DEV_TENSTORRENT = "/dev/tenstorrent"
 
@@ -171,7 +177,10 @@ def parallel_reset_device_ioctl(device_ids: List[int], flag: int) -> List[int]:
         return []
 
     def ioctl_one(interface_id: int) -> tuple[int, bool]:
-        return interface_id, reset_device_ioctl(interface_id, flag)
+        try:
+            return interface_id, reset_device_ioctl(interface_id, flag)
+        except OSError:  # the chip dropped off the bus
+            return interface_id, False
 
     failed: List[int] = []
     with ThreadPoolExecutor(max_workers=len(device_ids)) as pool:
@@ -408,10 +417,10 @@ def _glx_chips() -> tuple:
     return known, present
 
 
-def _wait_for_glx_chips() -> tuple:
-    """Recount every second until GLX_EXPECTED_CHIPS are back, or GLX_RECOUNT_TIMEOUT_S
-    passes. Returns what _glx_chips returns."""
-    deadline = time.monotonic() + GLX_RECOUNT_TIMEOUT_S
+def _wait_for_glx_chips(timeout_s: int) -> tuple:
+    """Recount every second until GLX_EXPECTED_CHIPS are back, or timeout_s passes.
+    Returns what _glx_chips returns."""
+    deadline = time.monotonic() + timeout_s
     shown = None
     while True:
         known, present = _glx_chips()
@@ -423,59 +432,47 @@ def _wait_for_glx_chips() -> tuple:
         time.sleep(1)
 
 
-def glx_6u_trays_reset(
-    reinit: bool = True,
-    ubb_num: str = "0xF",
-    dev_num: str = "0xFF",
-    op_mode: str = GLX_IPMI_OP_MODE_NO_RETIMER,
-    reset_time: str = "0xF",
-    print_status: bool = True,
-    use_umd: bool = False,
-):
-    """
-    Reset the ASICs on the galaxy systems with the following steps:
-    1. Perform USER_RESET ioctl on all chips
-    2. Reset the trays with IPMI (op_mode 0x3, no PCIe retimer)
-    3. Recount every second, up to 120 s, until all 32 chips are back
-       (config answers, driver bound, reset marker cleared)
-    4. Perform POST_RESET ioctl on the chips that are back
-    5. Reinit all chips
-    Exits GLX_EXIT_CHIPS_MISSING (4) naming each chip not back, by BDF and tray.
+def _glx_silent_arcs(present: dict) -> List[str]:
+    """BDFs of the chips whose ARC does not answer: tt-kmd's tt_heartbeat cannot be read
+    or stands still. Not checked when no chip has that file (older tt-kmd)."""
 
-    Args:
-        reinit: Whether to reinitialize the chips after reset.
-        ubb_num: The UBB number to reset. 0x0~0xF (bit map)
-        dev_num: The device number to reset. 0x0~0xFF(bit map)
-        op_mode: IPMI operation mode. 0x3 = reset without PCIe retimer (BMC v0.05.22+).
-        reset_time: The reset time to use. resolution 10ms (ex. 0xF => 15 => 150ms)
-        print_status: Whether to print out animations while detecting chips.
-        use_umd: Whether to enumerate/reinit with UMD or pyluwen.
-    """
-    # First, check if we're trying to do anything other than a full reset
-    if (
-        ubb_num != "0xF"
-        or dev_num != "0xFF"
-        or op_mode != GLX_IPMI_OP_MODE_NO_RETIMER
-        or reset_time != "0xF"
-    ):
-        print(
-            CMD_LINE_COLOR.RED,
-            "Error: Galaxy 6U IPMI reset only supports full Galaxy reset ",
-            f"(ubb_num=0xF, dev_num=0xFF, op_mode={GLX_IPMI_OP_MODE_NO_RETIMER}, reset_time=0xF)",
-            CMD_LINE_COLOR.ENDC,
-        )
-        sys.exit(1)
-    print(
-        CMD_LINE_COLOR.PURPLE,
-        "Resetting WH Galaxy trays with reset command...",
-        CMD_LINE_COLOR.ENDC,
+    def heartbeat(bdf):
+        path = f"{SYSFS_PCI}/devices/{bdf}/tenstorrent/tenstorrent!{present[bdf]}/tt_heartbeat"
+        try:
+            with open(path) as f:
+                return f.read()
+        except OSError:
+            return "unreadable" if os.path.exists(path) else None
+
+    first = {bdf: heartbeat(bdf) for bdf in present}
+    silent = list(present) if any(first.values()) else []
+    deadline = time.monotonic() + GLX_ARC_TIMEOUT_S
+    while silent and time.monotonic() < deadline:
+        time.sleep(0.1)
+        silent = [b for b in silent if heartbeat(b) in (first[b], "unreadable", None)]
+    return sorted(silent)
+
+
+def _rescan_pci() -> None:
+    """Let the kernel look for chips that are off the bus: a reset alone does not add them back."""
+    subprocess.run(
+        ["sudo", "tee", f"{SYSFS_PCI}/rescan"], input="1", capture_output=True, text=True
     )
+
+
+def _glx_reset_once(use_umd: bool, known_before: dict, timeout_s: int) -> int:
+    """One Galaxy reset, steps 1-5 of glx_6u_trays_reset. Returns 0 when all chips are
+    back, took POST_RESET and their ARCs answer, else the exit code, after naming the
+    chips at fault."""
+    if len(_glx_chips()[0]) < GLX_EXPECTED_CHIPS:
+        print("Chips are off the PCIe bus, rescanning it before the reset...")
+        _rescan_pci()
+        _wait_for_glx_chips(GLX_RESCAN_TIMEOUT_S)
 
     if use_umd:
         device_ids = list(PCIDevice.enumerate_devices())
     else:
         device_ids = pci_scan()
-    known_before, _ = _glx_chips()
 
     if should_use_secondary_bus_reset(True):
         print(
@@ -508,8 +505,12 @@ def glx_6u_trays_reset(
 
     # IPMI reset without PCIe retimer (BMC v0.05.22+). Do not fall back to
     # op_mode 0x0 — that asserts RST_RETIMER_PERST_N and can drop NVMe.
-    run_galaxy_ipmi_reset(ubb_num, dev_num, op_mode, reset_time)
-    known, present = _wait_for_glx_chips()
+    run_galaxy_ipmi_reset()
+    wormhole = "0x401e" in known_before.values()
+    if wormhole:
+        time.sleep(GLX_WORMHOLE_WAIT_S)
+        timeout_s = GLX_LAST_RECOUNT_TIMEOUT_S
+    known, present = _wait_for_glx_chips(timeout_s)
 
     # Issue POST_RESET ioctl on the devices that came back
     print(
@@ -526,41 +527,113 @@ def glx_6u_trays_reset(
             f"Error: POST_RESET failed for device /dev/tenstorrent/{interface_id}.",
             CMD_LINE_COLOR.ENDC,
         )
+    silent_arcs = [] if wormhole else _glx_silent_arcs(present)
 
-    known.update(known_before)
-    ubb_bus_ids = (
-        constants.WH_UBB_BUS_IDS
-        if "0x401e" in known.values()
-        else constants.BH_UBB_BUS_IDS
-    )
-    missing = set(known) - set(present)
-    if len(present) < GLX_EXPECTED_CHIPS and "0x401e" not in known.values():
-        # A chip already off the bus before the reset is in neither list: derive
-        # it from the tray layout, 8 chips per tray at bus base + 1..8. Blackhole
-        # only: the Wormhole Galaxy's chip addresses are not assumed.
-        domain = next(iter(known), "0000:").split(":")[0]
-        missing |= {
-            f"{domain}:{base + i:02x}:00.0"
-            for base in ubb_bus_ids.values()
-            for i in range(1, 9)
-        } - set(present)
-    missing = sorted(missing)
-    for bdf in missing:
-        tray = galaxy_tray(int(bdf.split(":")[1], 16), ubb_bus_ids)
+    ubb_bus_ids = constants.WH_UBB_BUS_IDS if wormhole else constants.BH_UBB_BUS_IDS
+    missing = []
+    if len(present) < GLX_EXPECTED_CHIPS:
+        known.update(known_before)
+        if not wormhole:
+            # A chip already off the bus before the reset is in neither list: derive
+            # it from the tray layout, 8 chips per tray at bus base + 1..8. Blackhole
+            # only: the Wormhole Galaxy's chip addresses are not assumed.
+            domain = next(iter(known), "0000:").split(":")[0]
+            for base in ubb_bus_ids.values():
+                for i in range(1, 9):
+                    known.setdefault(f"{domain}:{base + i:02x}:00.0", "")
+        missing = sorted(set(known) - set(present))
+    for bdf in missing + silent_arcs:
+        tray_bus = int(bdf.split(":")[1], 16) & 0xF0
+        tray = next((t for t, base in ubb_bus_ids.items() if base == tray_bus), "?")
+        fault = (
+            "ARC does not answer"
+            if bdf in silent_arcs
+            else "did not come back (or kept its reset marker)"
+        )
         print(
             CMD_LINE_COLOR.RED,
-            f"Error: chip {bdf} (tray {tray}) did not come back (or kept its reset marker) after reset.",
+            f"Error: chip {bdf} (tray {tray}) {fault} after reset.",
             CMD_LINE_COLOR.ENDC,
         )
-    if missing or len(present) < GLX_EXPECTED_CHIPS:
+    if len(present) < GLX_EXPECTED_CHIPS:
         print(
             CMD_LINE_COLOR.RED,
             f"Only {len(present)}/{GLX_EXPECTED_CHIPS} chips back.",
             CMD_LINE_COLOR.ENDC,
         )
-        sys.exit(GLX_EXIT_CHIPS_MISSING)
-    if post_reset_failed:
+        return GLX_EXIT_CHIPS_MISSING
+    return 1 if post_reset_failed or silent_arcs else 0
+
+
+def glx_6u_trays_reset(
+    reinit: bool = True,
+    ubb_num: str = "0xF",
+    dev_num: str = "0xFF",
+    op_mode: str = GLX_IPMI_OP_MODE_NO_RETIMER,
+    reset_time: str = "0xF",
+    print_status: bool = True,
+    use_umd: bool = False,
+):
+    """
+    Reset the ASICs on the galaxy systems with the following steps:
+    1. Perform USER_RESET ioctl on all chips, after a PCI rescan if any is off the bus
+    2. Reset the trays with IPMI (op_mode 0x3, no PCIe retimer)
+    3. Recount every second until all 32 chips are back
+       (config answers, driver bound, reset marker cleared)
+    4. Perform POST_RESET ioctl on the chips that are back
+    5. Check that every chip's ARC heartbeat moves
+       (Wormhole: wait 30 s before step 3 and skip step 5)
+    6. If a chip failed any of this, start again, up to GLX_RESET_TRIES times
+    7. Reinit all chips
+    Exits GLX_EXIT_CHIPS_MISSING (4) naming each chip not back, by BDF and tray, when
+    the last try still left one missing.
+
+    Args:
+        reinit: Whether to reinitialize the chips after reset.
+        ubb_num: The UBB number to reset. 0x0~0xF (bit map)
+        dev_num: The device number to reset. 0x0~0xFF(bit map)
+        op_mode: IPMI operation mode. 0x3 = reset without PCIe retimer (BMC v0.05.22+).
+        reset_time: The reset time to use. resolution 10ms (ex. 0xF => 15 => 150ms)
+        print_status: Whether to print out animations while detecting chips.
+        use_umd: Whether to enumerate/reinit with UMD or pyluwen.
+    """
+    # First, check if we're trying to do anything other than a full reset
+    if (
+        ubb_num != "0xF"
+        or dev_num != "0xFF"
+        or op_mode != GLX_IPMI_OP_MODE_NO_RETIMER
+        or reset_time != "0xF"
+    ):
+        print(
+            CMD_LINE_COLOR.RED,
+            "Error: Galaxy 6U IPMI reset only supports full Galaxy reset ",
+            f"(ubb_num=0xF, dev_num=0xFF, op_mode={GLX_IPMI_OP_MODE_NO_RETIMER}, reset_time=0xF)",
+            CMD_LINE_COLOR.ENDC,
+        )
         sys.exit(1)
+    print(
+        CMD_LINE_COLOR.PURPLE,
+        "Resetting WH Galaxy trays with reset command...",
+        CMD_LINE_COLOR.ENDC,
+    )
+
+    known_before, _ = _glx_chips()
+    for attempt in range(1, GLX_RESET_TRIES + 1):
+        last = attempt == GLX_RESET_TRIES
+        code = _glx_reset_once(
+            use_umd,
+            known_before,
+            GLX_LAST_RECOUNT_TIMEOUT_S if last else GLX_RECOUNT_TIMEOUT_S,
+        )
+        if code == 0:
+            break
+        if last:
+            sys.exit(code)
+        print(
+            CMD_LINE_COLOR.YELLOW,
+            f"Resetting again (try {attempt + 1} of {GLX_RESET_TRIES})...",
+            CMD_LINE_COLOR.ENDC,
+        )
 
     print(
         CMD_LINE_COLOR.PURPLE,

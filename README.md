@@ -378,7 +378,7 @@ Recount after reset: 32/32 chips present
 ```
 This prefers `ipmitool raw 0x30 0x8B 0xF 0xFF 0x3 0xF` (no PCIe retimer reset). If that command fails — including older BMCs that reject it with `rsp=0xc9` (Parameter out of range) — tt-smi prints an error and falls back to the legacy `0x0` retimer reset so the trays still reset. BMC firmware v0.05.22 or later is required for the no-retimer path.
 
-After the reset, tt-smi recounts the chips every second for up to 120 s, sends POST_RESET to each chip that came back, and exits with code 4 if fewer than 32 did, naming each missing chip by PCI BDF and tray.
+After the reset, tt-smi counts the chips until all 32 are back and sends them POST_RESET. If a chip is still missing after 15 s, fails POST_RESET, or its ARC does not answer, it resets the Galaxy again, up to 3 tries in total. A chip that is off the PCIe bus is first looked for with a PCI rescan. It exits 0 only with 32/32 chips and every ARC answering. If a chip is still missing after the last try, it exits with code 4 and names the chip by PCI BDF and tray. On a Wormhole Galaxy it still waits 30 s before counting and does not check the ARCs.
 To identify the correct tray number for resetting specific devices, users can run `tt-smi -glx_list_tray_to_device / --galaxy_6u_list_tray_to_device`. This command displays a mapping table that shows the relationship between tray numbers, tray bus IDs, and the corresponding PCI device IDs, making it easier to target the appropriate devices for reset operations. Note that this command should not be run in a virtual machine (VM) environment as it requires direct hardware access to the Galaxy system.
 
 ```
