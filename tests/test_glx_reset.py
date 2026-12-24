@@ -36,6 +36,24 @@ def set_marker(galaxy, bdfs, on):
         )
 
 
+class FakeDevice:
+    """Chip whose Ethernet ports are all up, unless ports[chip] says otherwise."""
+
+    ports = {}  # chip: (port, its status, or an exception for the whole chip)
+
+    @classmethod
+    def create(cls, index):
+        device = cls()
+        device.port, device.status = cls.ports.get(index, (0, 1))
+        if isinstance(device.status, Exception):
+            raise device.status
+        return device
+
+    def noc_read32(self, x, y, addr):
+        assert (y, addr) == (25, 0x7CC04) and 20 <= x <= 29
+        return self.status if x - 20 == self.port else 1
+
+
 @pytest.fixture
 def fake_galaxy(tmp_path, monkeypatch):
     """Fake sysfs with 32 chips (device nodes 0-31) and every hardware step stubbed out."""
@@ -54,6 +72,8 @@ def fake_galaxy(tmp_path, monkeypatch):
     monkeypatch.setattr(reset, "GLX_RESCAN_TIMEOUT_S", 0)
     monkeypatch.setattr(reset, "GLX_ARC_TIMEOUT_S", 0.05)
     monkeypatch.setattr(reset, "_rescan_pci", lambda: None)
+    monkeypatch.setattr(reset, "TTDevice", FakeDevice)
+    monkeypatch.setattr(FakeDevice, "ports", {})
     ioctls = []
     monkeypatch.setattr(
         reset,
@@ -271,8 +291,29 @@ def test_wormhole_keeps_the_30_s_wait_and_skips_the_arc_check(galaxy, monkeypatc
     assert slept == [30]
 
 
+def test_wormhole_with_every_chip_off_the_bus_before_the_reset(galaxy, monkeypatch):
+    for bdf in GALAXY_BDFS:
+        (galaxy / "devices" / bdf / "device").write_text("0x401e\n")
+    (galaxy / "devices").rename(galaxy / "off")
+    (galaxy / "devices").mkdir()
+
+    def rescan():
+        (galaxy / "devices").rmdir()
+        (galaxy / "off").rename(galaxy / "devices")
+
+    monkeypatch.setattr(reset, "_rescan_pci", rescan)
+    slept = []
+    monkeypatch.setattr(reset.time, "sleep", slept.append)
+    assert run_reset() == 0
+    assert slept == [30]
+
+
 def test_chips_back_at_other_addresses_are_not_missing(galaxy, monkeypatch):
+    FakeDevice.ports[31] = 8, 2  # a cable port without a partner
+    resets = []
+
     def ipmi_reset():
+        resets.append(1)
         old = galaxy / "devices" / GALAXY_BDFS[31]
         if old.exists():
             shutil.rmtree(old)
@@ -280,3 +321,51 @@ def test_chips_back_at_other_addresses_are_not_missing(galaxy, monkeypatch):
 
     monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", ipmi_reset)
     assert run_reset() == 0
+    assert len(resets) == 1
+
+
+@pytest.mark.parametrize(
+    "port, before, after, code, resets_done",
+    [
+        # Port 5 goes to a chip in the box: must be up, else reset again
+        (5, 1, [0, 0, 1], 0, 1),
+        (5, 1, [0, 2], 1, 3),
+        (5, 2, [0, 2], 1, 3),  # a link that was already dead is still a fault
+        (5, 3, [0, 3], 1, 3),
+        (5, RuntimeError("hung"), [0, 1], 0, 1),
+        (5, 1, [RuntimeError("hung")], 1, 3),
+        # Port 8 goes to a cable: must be up only if it was up before
+        (8, 1, [0, 0, 1], 0, 1),
+        (8, 1, [0, 2], 1, 3),
+        (8, 2, [0, 2], 0, 1),  # no partner before
+        # Not known to be up before: waits for it, but it is no fault
+        (8, 0xFFFFFFFF, [0, 0, 2], 0, 1),
+        (8, 0xFFFFFFFF, [0], 0, 1),
+        (8, 0, [0], 0, 1),
+    ],
+)
+def test_waits_for_the_ethernet_links(
+    galaxy, monkeypatch, capsys, port, before, after, code, resets_done
+):
+    FakeDevice.ports[9] = port, before
+    resets = []
+    clock = [0.0]
+
+    def ipmi_reset():
+        resets.append(1)
+        states = iter(after)
+        FakeDevice.ports[9] = port, next(states)
+
+        def sleep(seconds):
+            clock[0] += seconds
+            FakeDevice.ports[9] = port, next(states, after[-1])
+
+        monkeypatch.setattr(reset.time, "sleep", sleep)
+
+    monkeypatch.setattr(reset.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(reset, "run_galaxy_ipmi_reset", ipmi_reset)
+    assert run_reset() == code
+    assert len(resets) == resets_done
+    kind = "cable" if port == 8 else "Ethernet"
+    fault = f"chip 0000:42:00.0 (tray 2) has {kind} port(s) ["
+    assert (fault in capsys.readouterr().out) == (code == 1)

@@ -37,6 +37,7 @@ from pyluwen import (
 from tt_umd import (
     WarmReset,
     PCIDevice,
+    TTDevice,
 )
 from tt_tools_common.utils_common.tools_utils import (
     detect_chips_with_callback,
@@ -58,6 +59,27 @@ GLX_LAST_RECOUNT_TIMEOUT_S = 120
 GLX_WORMHOLE_WAIT_S = 30  # Wormhole firmware boots slower: up to 90 s on a Galaxy
 GLX_RESCAN_TIMEOUT_S = 5
 GLX_ARC_TIMEOUT_S = 3  # a running ARC moves its heartbeat about 10 times a second
+# Links are up about 5 s after the chips; a port without a partner trains for 40-60 s.
+GLX_LINKS_TIMEOUT_S = 60
+# The Ethernet cores a Blackhole Galaxy uses (translated NOC coordinates; 2 more per chip
+# are not connected) and tt-umd's eth_status_t.port_status
+ETH_CORES = [(x, 25) for x in range(20, 30)]
+ETH_PORT_STATUS_ADDR = 0x7CC04
+ETH_TRAINING, ETH_UP = 0, 1  # 2 = training failed, 3 = not connected
+# Ports of a Blackhole Galaxy tray that go to a cable connector, by ASIC (1-8, the last
+# digit of the PCI bus). The other ports are wired to a chip in the same box.
+# From UBB_BLACKHOLE in tt-metal's tools/scaleout/board/board.cpp.
+GLX_CABLE_PORTS = {
+    1: (0, 1, 2, 3, 8, 9),
+    2: (0, 1, 8, 9),
+    3: (0, 1, 8, 9),
+    4: (0, 1, 8, 9),
+    5: (2, 3, 8, 9),
+    6: (8, 9),
+    7: (8, 9),
+    8: (8, 9),
+}
+GLX_ANY_CABLE_PORT = (0, 1, 2, 3, 8, 9)  # chip at an unexpected bus address
 SYSFS_PCI = "/sys/bus/pci"
 DEV_TENSTORRENT = "/dev/tenstorrent"
 
@@ -190,7 +212,7 @@ def parallel_reset_device_ioctl(device_ids: List[int], flag: int) -> List[int]:
     return failed
 
 
-# Keep this function for now, but it's not used anywhere in the codebase. 
+# Keep this function for now, but it's not used anywhere in the codebase.
 # It is the check that is used in Funtest for Galaxy systems and we might need to reference it later.
 def check_wh_galaxy_eth_link_status(devices):
     """
@@ -403,7 +425,10 @@ def _glx_chips() -> tuple:
                 known[bdf] = f.read().strip()
             with open(os.path.join(path, "config"), "rb") as f:
                 config = f.read(6)
-            if config[:2] != b"\x52\x1e" or int.from_bytes(config[4:6], "little") & 0x40:
+            if (
+                config[:2] != b"\x52\x1e"
+                or int.from_bytes(config[4:6], "little") & 0x40
+            ):
                 continue
             driver = os.readlink(os.path.join(path, "driver"))
             nodes = glob.glob(os.path.join(path, "tenstorrent", "tenstorrent!*"))
@@ -453,16 +478,79 @@ def _glx_silent_arcs(present: dict) -> List[str]:
     return sorted(silent)
 
 
+def _glx_eth_ports(present: dict) -> dict:
+    """{(BDF, port): port status} of every Ethernet port that can be read (Blackhole)."""
+    ports = {}
+    for bdf, index in present.items():
+        try:
+            device = TTDevice.create(index)
+            for port, (x, y) in enumerate(ETH_CORES):
+                status = device.noc_read32(x, y, ETH_PORT_STATUS_ADDR)
+                if status <= 3:
+                    ports[bdf, port] = status
+        except Exception:  # not readable: left out
+            continue
+    return ports
+
+
+def _wait_for_glx_links(present: dict, before: dict) -> tuple:
+    """Wait until every port to a chip in this box is up, and every cable port that was up
+    before the reset. Returns the ports still down: ({BDF: [in-box ports]}, {BDF: [cable
+    ports]}). A cable port that was training or not readable before is waited for too, but
+    is no failure: it may have no partner.
+    """
+    print("Waiting for the Ethernet links...")
+    deadline = time.monotonic() + GLX_LINKS_TIMEOUT_S
+    while True:
+        now = _glx_eth_ports(present)
+        in_box, cables, unsure = {}, {}, {}
+        for bdf in sorted(present):
+            cable_ports = GLX_CABLE_PORTS.get(
+                int(bdf.split(":")[1], 16) & 0xF, GLX_ANY_CABLE_PORT
+            )
+            for port in range(len(ETH_CORES)):
+                old = before.get((bdf, port), ETH_TRAINING)
+                new = now.get((bdf, port), ETH_TRAINING)
+                if new == ETH_UP:
+                    continue
+                if port not in cable_ports:
+                    in_box.setdefault(bdf, []).append(port)
+                elif old == ETH_UP:
+                    cables.setdefault(bdf, []).append(port)
+                elif old == new == ETH_TRAINING:
+                    unsure.setdefault(bdf, []).append(port)
+        if not (in_box or cables or unsure) or time.monotonic() >= deadline:
+            up_now = list(now.values()).count(ETH_UP)
+            up_before = list(before.values()).count(ETH_UP)
+            print(f"Ethernet ports up: {up_now} (before the reset: {up_before})")
+            if unsure:
+                print(
+                    f"Cable ports still training, not known to be up before: {unsure}"
+                )
+            unread = sorted(set(present) - {bdf for bdf, _ in before})
+            if unread:
+                print(
+                    f"Cable links not checked, not readable before the reset: {unread}"
+                )
+            return in_box, cables
+        time.sleep(0.5)
+
+
 def _rescan_pci() -> None:
     """Let the kernel look for chips that are off the bus: a reset alone does not add them back."""
     subprocess.run(
-        ["sudo", "tee", f"{SYSFS_PCI}/rescan"], input="1", capture_output=True, text=True
+        ["sudo", "tee", f"{SYSFS_PCI}/rescan"],
+        input="1",
+        capture_output=True,
+        text=True,
     )
 
 
-def _glx_reset_once(use_umd: bool, known_before: dict, timeout_s: int) -> int:
-    """One Galaxy reset, steps 1-5 of glx_6u_trays_reset. Returns 0 when all chips are
-    back, took POST_RESET and their ARCs answer, else the exit code, after naming the
+def _glx_reset_once(
+    use_umd: bool, known_before: dict, ports_before: dict, timeout_s: int
+) -> int:
+    """One Galaxy reset, steps 1-6 of glx_6u_trays_reset. Returns the exit code: 0 when all
+    chips are back, took POST_RESET, their ARCs answer and their links are up. Names the
     chips at fault."""
     if len(_glx_chips()[0]) < GLX_EXPECTED_CHIPS:
         print("Chips are off the PCIe bus, rescanning it before the reset...")
@@ -506,11 +594,12 @@ def _glx_reset_once(use_umd: bool, known_before: dict, timeout_s: int) -> int:
     # IPMI reset without PCIe retimer (BMC v0.05.22+). Do not fall back to
     # op_mode 0x0 — that asserts RST_RETIMER_PERST_N and can drop NVMe.
     run_galaxy_ipmi_reset()
-    wormhole = "0x401e" in known_before.values()
+    wormhole = "0x401e" in {**known_before, **_glx_chips()[0]}.values()
     if wormhole:
         time.sleep(GLX_WORMHOLE_WAIT_S)
         timeout_s = GLX_LAST_RECOUNT_TIMEOUT_S
     known, present = _wait_for_glx_chips(timeout_s)
+    wormhole = wormhole or "0x401e" in known.values()
 
     # Issue POST_RESET ioctl on the devices that came back
     print(
@@ -527,10 +616,11 @@ def _glx_reset_once(use_umd: bool, known_before: dict, timeout_s: int) -> int:
             f"Error: POST_RESET failed for device /dev/tenstorrent/{interface_id}.",
             CMD_LINE_COLOR.ENDC,
         )
-    silent_arcs = [] if wormhole else _glx_silent_arcs(present)
+    faults, cables = {}, {}
+    if not wormhole:
+        faults = dict.fromkeys(_glx_silent_arcs(present), "ARC does not answer")
 
     ubb_bus_ids = constants.WH_UBB_BUS_IDS if wormhole else constants.BH_UBB_BUS_IDS
-    missing = []
     if len(present) < GLX_EXPECTED_CHIPS:
         known.update(known_before)
         if not wormhole:
@@ -541,15 +631,20 @@ def _glx_reset_once(use_umd: bool, known_before: dict, timeout_s: int) -> int:
             for base in ubb_bus_ids.values():
                 for i in range(1, 9):
                     known.setdefault(f"{domain}:{base + i:02x}:00.0", "")
-        missing = sorted(set(known) - set(present))
-    for bdf in missing + silent_arcs:
+        for bdf in sorted(set(known) - set(present)):
+            faults[bdf] = "did not come back (or kept its reset marker)"
+    elif not (wormhole or faults or post_reset_failed):
+        in_box, cables = _wait_for_glx_links(present, ports_before)
+        for bdf, ports in in_box.items():
+            faults[bdf] = f"has Ethernet port(s) {ports} down"
+    lines = list(faults.items())
+    for bdf, ports in cables.items():
+        lines.append(
+            (bdf, f"has cable port(s) {ports} down (check the cable and its other end)")
+        )
+    for bdf, fault in lines:
         tray_bus = int(bdf.split(":")[1], 16) & 0xF0
         tray = next((t for t, base in ubb_bus_ids.items() if base == tray_bus), "?")
-        fault = (
-            "ARC does not answer"
-            if bdf in silent_arcs
-            else "did not come back (or kept its reset marker)"
-        )
         print(
             CMD_LINE_COLOR.RED,
             f"Error: chip {bdf} (tray {tray}) {fault} after reset.",
@@ -562,7 +657,7 @@ def _glx_reset_once(use_umd: bool, known_before: dict, timeout_s: int) -> int:
             CMD_LINE_COLOR.ENDC,
         )
         return GLX_EXIT_CHIPS_MISSING
-    return 1 if post_reset_failed or silent_arcs else 0
+    return int(bool(post_reset_failed or lines))
 
 
 def glx_6u_trays_reset(
@@ -582,9 +677,11 @@ def glx_6u_trays_reset(
        (config answers, driver bound, reset marker cleared)
     4. Perform POST_RESET ioctl on the chips that are back
     5. Check that every chip's ARC heartbeat moves
-       (Wormhole: wait 30 s before step 3 and skip step 5)
-    6. If a chip failed any of this, start again, up to GLX_RESET_TRIES times
-    7. Reinit all chips
+    6. Wait up to GLX_LINKS_TIMEOUT_S until every Ethernet link inside the box is up,
+       and every cable link that was up before the reset
+       (Wormhole: wait 30 s before step 3 and skip steps 5 and 6)
+    7. If anything failed, start again, up to GLX_RESET_TRIES times
+    8. Reinit all chips
     Exits GLX_EXIT_CHIPS_MISSING (4) naming each chip not back, by BDF and tray, when
     the last try still left one missing.
 
@@ -617,12 +714,15 @@ def glx_6u_trays_reset(
         CMD_LINE_COLOR.ENDC,
     )
 
-    known_before, _ = _glx_chips()
+    known_before, present = _glx_chips()
+    wormhole = "0x401e" in known_before.values()
+    ports_before = {} if wormhole else _glx_eth_ports(present)
     for attempt in range(1, GLX_RESET_TRIES + 1):
         last = attempt == GLX_RESET_TRIES
         code = _glx_reset_once(
             use_umd,
             known_before,
+            ports_before,
             GLX_LAST_RECOUNT_TIMEOUT_S if last else GLX_RECOUNT_TIMEOUT_S,
         )
         if code == 0:
