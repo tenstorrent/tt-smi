@@ -371,13 +371,16 @@ There are several options available for resetting Galaxy 6U trays.
 tt-smi -glx_reset
  Resetting WH Galaxy trays with reset command...
 Executing command: sudo ipmitool raw 0x30 0x8B 0xF 0xFF 0x3 0xF
-Waiting for 30 seconds: 30
-Driver loaded
+Recount after reset: 32/32 chips present
+Waiting for the Ethernet links...
+Ethernet ports up: 302 (before the reset: 302)
  Re-initializing boards after reset....
  Detected Chips: 32
  Re-initialized 32 boards after reset. Exiting...
 ```
 This prefers `ipmitool raw 0x30 0x8B 0xF 0xFF 0x3 0xF` (no PCIe retimer reset). If that command fails — including older BMCs that reject it with `rsp=0xc9` (Parameter out of range) — tt-smi prints an error and falls back to the legacy `0x0` retimer reset so the trays still reset. BMC firmware v0.05.22 or later is required for the no-retimer path.
+
+After the reset, tt-smi counts the chips until all 32 are back and sends them POST_RESET. Then it waits up to 60 s until every Ethernet link inside the box is up, and every cable link that was up before the reset. If a chip is still missing after 15 s, fails POST_RESET, its ARC does not answer or one of those links stays down, it resets the Galaxy again, up to 3 tries in total. A chip that is off the PCIe bus is first looked for with a PCI rescan. It exits 0 only with 32/32 chips, every ARC answering and those links up. If a link is still down after the last try, it names the port and exits with code 1. A cable port that was not up before the reset may have no partner and does not count as a fault. If a chip is still missing after the last try, it exits with code 4 and names the chip by PCI BDF and tray. On a Wormhole Galaxy it still waits 30 s before counting and does not check the ARCs or the Ethernet ports.
 To identify the correct tray number for resetting specific devices, users can run `tt-smi -glx_list_tray_to_device / --galaxy_6u_list_tray_to_device`. This command displays a mapping table that shows the relationship between tray numbers, tray bus IDs, and the corresponding PCI device IDs, making it easier to target the appropriate devices for reset operations. Note that this command should not be run in a virtual machine (VM) environment as it requires direct hardware access to the Galaxy system.
 
 ```
